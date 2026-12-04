@@ -64,6 +64,7 @@ let DATA=null,busy=false,stopper=null,curRec=null,lastWav={};
 /* Edge's built-in speech recognition often fails (network error), so on Edge — and whenever the browser's
    recognition fails — the recording is sent to the app, which transcribes it on the server (Groq / Azure / Gemini). */
 const isEdge=/Edg\//.test(navigator.userAgent);
+const isMobile=/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)||!!(navigator.userAgentData&&navigator.userAgentData.mobile)||(navigator.platform==="MacIntel"&&navigator.maxTouchPoints>1);
 let browserBroken=false,noRec=false;   /* noRec: phone that cannot record and recognise at the same time */
 const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
 
@@ -81,16 +82,29 @@ function speak(text,k,sp){return new Promise(res=>{if(!("speechSynthesis"in wind
  u.onend=u.onerror=fin;setTimeout(fin,3000+text.length*160);speechSynthesis.speak(u)})}
 
 /* ---------- recording (for "my voice" and Azure) ---------- */
-async function startRecorder(){
- const st=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true}});
- const ac=new(window.AudioContext||window.webkitAudioContext)(),src=ac.createMediaStreamSource(st),pr=ac.createScriptProcessor(4096,1,1),chunks=[];
- let voiced=false,silent=0;const t0=performance.now(),rec={onauto:null};
- pr.onaudioprocess=e=>{const d=e.inputBuffer.getChannelData(0);chunks.push(new Float32Array(d));let s=0;for(let i=0;i<d.length;i++)s+=d[i]*d[i];
-  const rms=Math.sqrt(s/d.length),dur=d.length/ac.sampleRate;if(rms>0.02){voiced=true;silent=0}else if(voiced)silent+=dur;
-  if(rec.onauto&&((voiced&&silent>1.3)||performance.now()-t0>15000)){const f=rec.onauto;rec.onauto=null;f()}};
+/* Phones only let audio processing start during a tap. So the AudioContext is created / resumed synchronously
+   in the tap (audioCtx() is called before any await) and reused; a timer (not the audio callback) ends the
+   recording, so a paused context can never hang the page. */
+let AC=null;
+function audioCtx(){try{if(!AC||AC.state==="closed")AC=new(window.AudioContext||window.webkitAudioContext)();if(AC.state!=="running")AC.resume().catch(()=>{})}catch(e){}return AC}
+async function startRecorder(ac){
+ const st=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+ if(!ac)ac=audioCtx();if(ac.state!=="running"){try{await ac.resume()}catch(e){}}
+ const src=ac.createMediaStreamSource(st),pr=ac.createScriptProcessor(4096,1,1),chunks=[];
+ let voiced=false,silentMs=0,frames=0,peak=0;const t0=performance.now(),rec={onauto:null,stats:null};
+ pr.onaudioprocess=e=>{const d=e.inputBuffer.getChannelData(0);frames++;chunks.push(new Float32Array(d));let s=0;for(let i=0;i<d.length;i++)s+=d[i]*d[i];
+  const rms=Math.sqrt(s/d.length);peak=Math.max(peak,rms);if(rms>0.015){voiced=true;silentMs=0}else if(voiced)silentMs+=1000*d.length/ac.sampleRate};
  src.connect(pr);pr.connect(ac.destination);
- rec.stop=()=>{try{pr.disconnect();src.disconnect()}catch(e){}st.getTracks().forEach(t=>t.stop());const r=ac.sampleRate;ac.close();return encodeWav(chunks,r)};
+ const fire=()=>{if(rec.onauto){const f=rec.onauto;rec.onauto=null;f()}};
+ const iv=setInterval(()=>{const el=performance.now()-t0;if((voiced&&silentMs>1300)||el>15000||(frames===0&&el>4000))fire()},200);
+ rec.stop=()=>{clearInterval(iv);try{pr.disconnect();src.disconnect()}catch(e){}st.getTracks().forEach(t=>t.stop());
+  rec.stats={frames,peak,voiced};return frames?encodeWav(chunks,ac.sampleRate):null};
  return rec}
+/* why a recording failed, in words */
+function recProblem(rec){const s=rec&&rec.stats;if(!s)return"";
+ if(!s.frames)return"녹음이 시작되지 않았습니다. 화면을 한 번 누른 뒤 🎤를 다시 눌러 주세요 (휴대폰은 탭할 때만 오디오가 켜집니다).";
+ if(s.peak<0.004)return"마이크 소리가 녹음되지 않았습니다. 다른 앱(통화·녹음·음성비서)이 마이크를 쓰고 있지 않은지, 브라우저의 마이크 권한이 ‘허용’인지 확인하세요.";
+ return""}
 function encodeWav(chunks,rate){const len=chunks.reduce((s,c)=>s+c.length,0),all=new Float32Array(len);let o=0;for(const c of chunks){all.set(c,o);o+=c.length}
  const ratio=rate/16000,n=Math.floor(len/ratio),buf=new ArrayBuffer(44+n*2),dv=new DataView(buf),pcm=new Int16Array(buf,44,n);
  for(let i=0;i<n;i++){const a=Math.floor(i*ratio),b=Math.max(a+1,Math.min(len,Math.floor((i+1)*ratio)));let s=0;for(let k=a;k<b;k++)s+=all[k];const v=Math.max(-1,Math.min(1,s/(b-a)));pcm[i]=v<0?v*32768:v*32767}
@@ -131,9 +145,9 @@ const canServer=()=>!!(DATA&&DATA.server&&fromApp());
 function modeFor(){const m=$("mode").value;
  if(m==="server")return canServer()?"server":(SR?"browser":"none");
  if(m==="browser")return SR?"browser":(canServer()?"server":"none");
- return (isEdge||browserBroken||!SR)&&canServer()?"server":(SR?"browser":"none")}
+ return (isEdge||isMobile||browserBroken||!SR)&&canServer()?"server":(SR?"browser":"none")}
 function modeNote(){const m=modeFor();
- return m==="server"?(isEdge&&$("mode").value==="auto"?"Edge 감지 → 서버 인식 사용 (녹음 → 앱이 Groq 등으로 인식)":"서버 인식 사용 (녹음 → 앱이 Groq 등으로 인식)")
+ return m==="server"?($("mode").value==="auto"&&(isEdge||isMobile)?(isMobile?"휴대폰 감지":"Edge 감지")+" → 서버 인식 사용 (녹음 → 앱이 Gemini/Groq 등으로 인식)":"서버 인식 사용 (녹음 → 앱이 Gemini/Groq 등으로 인식)")
   :m==="browser"?"브라우저 음성 인식 사용"+(canServer()?" (실패하면 서버 인식으로 자동 전환)":"")
   :"이 브라우저는 음성 인식이 없습니다 — 앱에서 열고 GROQ_API_KEY를 설정하면 서버 인식을 쓸 수 있어요"}
 $("mode").value=store.get("dd_mode")||"auto";
@@ -143,16 +157,21 @@ $("mode").onchange=()=>{store.set("dd_mode",$("mode").value);if(DATA)render()};
 async function check(i,lang){
  const btn=document.querySelector(`[data-mic="${i}"][data-l="${lang}"]`),box=$(`res-${i}-${lang}`),l=DATA.lines[i],target=lang==="en"?l.en:l[lang];
  if(busy){stopper&&stopper();return}if(!target)return;
+ const ac=audioCtx();   /* must happen in the tap, before any await */
  if($("shadow").checked){btn.disabled=true;await speak(target,lang,l.speaker==="B"?"B":"A");btn.disabled=false}
  busy=true;btn.classList.add("rec");btn.textContent="■";box.innerHTML='<span class="note">🎙 지금 말하세요 — 말을 멈추면 자동으로 끝나요 (■ 누르면 종료)</span>';
  const done=()=>{busy=false;stopper=null;btn.classList.remove("rec");btn.textContent="🎤"};
  let rec=null,out;const mode=modeFor();
- try{if(!(noRec&&mode==="browser"))rec=await startRecorder()}catch(e){if(mode!=="browser"||DATA.azure){box.innerHTML=`<span class="bad">마이크를 쓸 수 없습니다 (${esc(e.name||e.message)}). 주소창 왼쪽의 사이트 설정에서 마이크를 ‘허용’으로 바꾸고 새로고침하세요.</span>`;done();return}}
- const viaServer=async(wav)=>{box.innerHTML='<span class="note">인식 중… (서버)</span>';const r=await serverRecognize(wav,lang);
+ const skipRec=mode==="browser"&&(noRec||(isMobile&&!DATA.azure));   /* phones: recognition alone, the recorder would take the mic */
+ try{if(!skipRec)rec=await startRecorder(ac)}catch(e){if(mode!=="browser"||DATA.azure){box.innerHTML=`<span class="bad">마이크를 쓸 수 없습니다 (${esc(e.name||e.message)}). 주소창 왼쪽의 사이트 설정에서 마이크를 ‘허용’으로 바꾸고 새로고침하세요.</span>`;done();return}}
+ const viaServer=async(wav)=>{const why=recProblem(rec);if(why||!wav)return{error:why||"녹음된 소리가 없습니다. 다시 해 보세요.",wav};
+  box.innerHTML='<span class="note">인식 중… (서버)</span>';const r=await serverRecognize(wav,lang);
   if(r.error)return{error:r.error,wav};if(!r.text)return{error:"말소리를 알아듣지 못했어요. 다시 해 보세요.",wav};
   const s=match(target,r.text,lang);return{engine:r.engine||"서버 인식",heard:r.text,score:s.score,ops:s.ops,wav}};
  if(DATA.azure&&fromApp()&&rec){
-  await new Promise(r=>{rec.onauto=r;stopper=r});const wav=rec.stop();box.innerHTML='<span class="note">발음 채점 중…</span>';
+  await new Promise(r=>{rec.onauto=r;stopper=r});const wav=rec.stop();const why=recProblem(rec);
+  if(why||!wav){box.innerHTML=`<span class="bad">${esc(why||"녹음된 소리가 없습니다.")}</span>`;done();return}
+  box.innerHTML='<span class="note">발음 채점 중…</span>';
   const r=await assessViaApp(wav,target,lang);out=r.error?{error:r.error,wav}:Object.assign({engine:"Azure 발음 평가",wav},r.result);
   if(!out.error&&!out.heard)out.error="말소리를 알아듣지 못했어요. 다시 해 보세요.";
  }else if(mode==="server"&&rec){
@@ -160,14 +179,14 @@ async function check(i,lang){
  }else if(SR){
   stopper=()=>curRec&&curRec.stop();
   const {alts,err}=await recognize(lang,t=>box.innerHTML=`<span class="note">🎙 ${esc(t)}</span>`);
-  if(!alts.length&&rec&&canServer()&&/network|not-allowed|service-not-allowed|audio-capture|language-not-supported|aborted/.test(err)){
+  if(!alts.length&&rec&&canServer()&&(/network|not-allowed|service-not-allowed|audio-capture|language-not-supported|aborted/.test(err)||(isMobile&&err==="no-speech"))){
    browserBroken=true;$("status").innerHTML=statusText();   /* remember for the rest of this session */
    box.innerHTML='<span class="note">브라우저 인식이 안 돼서 서버 인식으로 바꿉니다 — 계속 말하세요 (말을 멈추면 끝나요)</span>';
    await new Promise(r=>{rec.onauto=r;stopper=r});out=await viaServer(rec.stop());
   }else{
   const wav=rec?rec.stop():null;
-  if(!alts.length&&err==="audio-capture"&&rec){noRec=true;out={error:"이 기기는 녹음과 음성 인식을 동시에 못 해서 ‘내 목소리’ 녹음을 껐습니다. 🎤를 다시 눌러 주세요."}}
-  else if(!alts.length)out={error:err==="not-allowed"||err==="service-not-allowed"?"마이크 권한이 거부되었습니다. 주소창 왼쪽의 사이트 설정에서 마이크를 ‘허용’으로 바꾸고 새로고침하세요.":err==="network"?(isEdge?"Edge의 음성 인식이 실패했습니다. Apps Script 스크립트 속성에 GROQ_API_KEY(무료)를 넣으면 Edge에서도 서버 인식으로 됩니다. 지금은 Chrome에서 해 보세요.":"음성 인식 서버에 연결하지 못했습니다. 잠시 후 다시 해 보세요."):"말소리가 들리지 않았어요. 다시 해 보세요.",wav};
+  if(!alts.length&&rec&&(err==="audio-capture"||(isMobile&&err==="no-speech"))){noRec=true;out={error:"이 기기는 녹음과 음성 인식을 동시에 못 해서 ‘내 목소리’ 녹음을 껐습니다. 🎤를 다시 눌러 주세요."}}
+  else if(!alts.length)out={error:err==="not-allowed"||err==="service-not-allowed"?"마이크 권한이 거부되었습니다. 주소창 왼쪽의 사이트 설정에서 마이크를 ‘허용’으로 바꾸고 새로고침하세요.":err==="network"?(isEdge?"Edge의 음성 인식이 실패했습니다. Apps Script 스크립트 속성에 GROQ_API_KEY(무료)를 넣으면 Edge에서도 서버 인식으로 됩니다. 지금은 Chrome에서 해 보세요.":"음성 인식 서버에 연결하지 못했습니다. 잠시 후 다시 해 보세요."):err==="no-speech"?"말소리가 들리지 않았어요. 🎤를 누른 뒤 1초 안에 또렷하게 말해 보세요.":"말소리를 알아듣지 못했어요. 다시 해 보세요 ("+esc(err||"결과 없음")+").",wav};
   else{const best=alts.map(a=>Object.assign({a},match(target,a.t,lang))).sort((x,y)=>y.score-x.score)[0];out={engine:"브라우저 음성 인식",heard:best.a.t,score:best.score,ops:best.ops,wav}}
   }
  }else{await new Promise(r=>{rec.onauto=r;stopper=r});out={wav:rec.stop(),error:"이 브라우저는 음성 인식을 지원하지 않아 녹음만 했습니다 (Chrome·Safari 권장)."}}
